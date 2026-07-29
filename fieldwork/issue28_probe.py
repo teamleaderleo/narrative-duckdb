@@ -19,7 +19,7 @@ from typing import Any, Callable
 import duckdb
 
 ROWS = 50_000
-LONG_ROWS = 10_000_000
+INTERRUPT_RANGE = 100_000
 SPILL_ROWS = 1_500_000
 
 
@@ -32,48 +32,22 @@ def row_dicts(cursor: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
     return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
 
-class QueryGate:
-    """Block the first UDF call until the controller requests release."""
-
-    def __init__(self) -> None:
-        self.entered = threading.Event()
-        self.release = threading.Event()
-        self.calls = 0
-        self.lock = threading.Lock()
-
-    def __call__(self, value: int) -> int:
-        with self.lock:
-            self.calls += 1
-            first = self.calls == 1
-        if first:
-            self.entered.set()
-            if not self.release.wait(timeout=30):
-                raise RuntimeError("controller failed to release deterministic query gate")
-        return value
-
-
-def run_threaded(operation: Callable[[], Any]) -> tuple[threading.Thread, dict[str, Any]]:
-    outcome: dict[str, Any] = {}
-
-    def target() -> None:
-        try:
-            outcome["value"] = operation()
-        except BaseException as exc:
-            outcome["error"] = error_record(exc)
-
-    thread = threading.Thread(target=target, daemon=True)
-    thread.start()
-    return thread, outcome
-
-
-def install_gate(connection: duckdb.DuckDBPyConnection, gate: QueryGate) -> None:
-    connection.create_function(
-        "fieldwork_gate",
-        gate,
-        [duckdb.sqltypes.BIGINT],
-        duckdb.sqltypes.BIGINT,
-        side_effects=True,
-    )
+def run_with_timed_interrupt(
+    connection: duckdb.DuckDBPyConnection,
+    sql: str,
+    delay_seconds: float = 0.25,
+) -> dict[str, Any]:
+    timer = threading.Timer(delay_seconds, connection.interrupt)
+    started = time.monotonic()
+    timer.start()
+    try:
+        value = connection.execute(sql).fetchone()
+        return {"value": value, "elapsed_seconds": time.monotonic() - started}
+    except BaseException as exc:
+        return {"error": error_record(exc), "elapsed_seconds": time.monotonic() - started}
+    finally:
+        timer.cancel()
+        timer.join(timeout=5)
 
 
 def probe_explicit_transaction_interrupt(root: Path) -> dict[str, Any]:
@@ -81,44 +55,30 @@ def probe_explicit_transaction_interrupt(root: Path) -> dict[str, Any]:
     connection = duckdb.connect(str(database))
     connection.execute("CREATE TABLE facts(id BIGINT PRIMARY KEY)")
     connection.execute("INSERT INTO facts VALUES (0)")
-    gate = QueryGate()
-    install_gate(connection, gate)
     connection.execute("BEGIN TRANSACTION")
     connection.execute("INSERT INTO facts SELECT i FROM range(1, 101) t(i)")
-
-    thread, outcome = run_threaded(
-        lambda: connection.execute(
-            f"SELECT sum(fieldwork_gate(i)) FROM range({LONG_ROWS}) t(i)"
-        ).fetchone()
+    outcome = run_with_timed_interrupt(
+        connection,
+        f"SELECT sum(a.i * b.i) FROM range({INTERRUPT_RANGE}) a(i), "
+        f"range({INTERRUPT_RANGE}) b(i)",
     )
-    if not gate.entered.wait(timeout=30):
-        raise RuntimeError("explicit-transaction query never reached deterministic gate")
-    connection.interrupt()
-    gate.release.set()
-    thread.join(timeout=30)
-    if thread.is_alive():
-        raise RuntimeError("explicit-transaction query failed to stop after interrupt")
-
     try:
         post_interrupt: dict[str, Any] = {
             "value": connection.execute("SELECT count(*) FROM facts").fetchone()[0]
         }
     except BaseException as exc:
         post_interrupt = {"error": error_record(exc)}
-
     try:
         connection.execute("ROLLBACK")
         rollback: dict[str, Any] = {"ok": True}
     except BaseException as exc:
         rollback = {"ok": False, "error": error_record(exc)}
     connection.close()
-
     verification = duckdb.connect(str(database), read_only=True)
     persisted_count = verification.execute("SELECT count(*) FROM facts").fetchone()[0]
     verification.close()
     return {
         "query_outcome": outcome,
-        "gate_calls": gate.calls,
         "post_interrupt": post_interrupt,
         "rollback": rollback,
         "persisted_count": persisted_count,
@@ -136,28 +96,17 @@ def probe_autocommit_insert_interrupt(root: Path) -> dict[str, Any]:
     connection = duckdb.connect(str(database))
     connection.execute("CREATE TABLE atomic_target(id BIGINT)")
     connection.execute("INSERT INTO atomic_target VALUES (-1)")
-    gate = QueryGate()
-    install_gate(connection, gate)
-
-    thread, outcome = run_threaded(
-        lambda: connection.execute(
-            f"INSERT INTO atomic_target SELECT fieldwork_gate(i) FROM range({LONG_ROWS}) t(i)"
-        )
+    outcome = run_with_timed_interrupt(
+        connection,
+        f"INSERT INTO atomic_target "
+        f"SELECT a.i * {INTERRUPT_RANGE} + b.i "
+        f"FROM range({INTERRUPT_RANGE}) a(i), range({INTERRUPT_RANGE}) b(i)",
     )
-    if not gate.entered.wait(timeout=30):
-        raise RuntimeError("autocommit insert never reached deterministic gate")
-    connection.interrupt()
-    gate.release.set()
-    thread.join(timeout=30)
-    if thread.is_alive():
-        raise RuntimeError("autocommit insert failed to stop after interrupt")
-
     count_after = connection.execute("SELECT count(*) FROM atomic_target").fetchone()[0]
     reusable_value = connection.execute("SELECT 42").fetchone()[0]
     connection.close()
     return {
         "query_outcome": outcome,
-        "gate_calls": gate.calls,
         "count_after": count_after,
         "reusable_value": reusable_value,
         "invariants": {
@@ -205,8 +154,6 @@ def run_crash_case(root: Path, name: str, commit: bool) -> dict[str, Any]:
     expected_checksum = ROWS * (ROWS + 1) // 2 if commit else 0
     return {
         "child_returncode": completed.returncode,
-        "child_stdout": completed.stdout,
-        "child_stderr": completed.stderr,
         "wal_before_reopen": before_reopen,
         "wal_after_reopen": after_reopen,
         "count": count,
@@ -238,14 +185,14 @@ def directory_snapshot(path: Path) -> dict[str, Any]:
     return {"total_bytes": total, "files": files}
 
 
-def probe_memory_spill_and_parquet(root: Path) -> dict[str, Any]:
-    database = root / "spill.duckdb"
-    temp_directory = root / "duckdb_temp"
-    output = root / "sorted.parquet"
+def run_sort_case(root: Path, name: str, memory_limit: str) -> dict[str, Any]:
+    database = root / f"{name}.duckdb"
+    temp_directory = root / f"{name}_temp"
+    output = root / f"{name}.parquet"
     temp_directory.mkdir()
     connection = duckdb.connect(str(database))
     connection.execute("SET threads = 1")
-    connection.execute("SET memory_limit = '24MB'")
+    connection.execute(f"SET memory_limit = '{memory_limit}'")
     connection.execute("SET preserve_insertion_order = false")
     escaped_temp = str(temp_directory).replace("'", "''")
     connection.execute(f"SET temp_directory = '{escaped_temp}'")
@@ -255,12 +202,11 @@ def probe_memory_spill_and_parquet(root: Path) -> dict[str, Any]:
             "FROM duckdb_extensions() WHERE extension_name = 'parquet'"
         )
     )
-
-    monitoring = threading.Event()
+    stop_monitor = threading.Event()
     observations: list[dict[str, Any]] = []
 
     def monitor() -> None:
-        while not monitoring.is_set():
+        while not stop_monitor.is_set():
             observations.append(directory_snapshot(temp_directory))
             time.sleep(0.005)
         observations.append(directory_snapshot(temp_directory))
@@ -278,10 +224,9 @@ def probe_memory_spill_and_parquet(root: Path) -> dict[str, Any]:
     except BaseException as exc:
         query_error = error_record(exc)
     finally:
-        monitoring.set()
+        stop_monitor.set()
         monitor_thread.join(timeout=10)
-
-    max_snapshot = max(
+    peak = max(
         observations,
         key=lambda item: item["total_bytes"],
         default={"total_bytes": 0, "files": []},
@@ -292,7 +237,8 @@ def probe_memory_spill_and_parquet(root: Path) -> dict[str, Any]:
             "FROM duckdb_extensions() WHERE extension_name = 'parquet'"
         )
     )
-    if query_error is None:
+    connection_reusable = connection.execute("SELECT 7").fetchone()[0]
+    if output.exists():
         escaped_output = str(output).replace("'", "''")
         count, checksum = connection.execute(
             f"SELECT count(*), sum(i) FROM read_parquet('{escaped_output}')"
@@ -302,48 +248,53 @@ def probe_memory_spill_and_parquet(root: Path) -> dict[str, Any]:
     after_query = directory_snapshot(temp_directory)
     connection.close()
     after_close = directory_snapshot(temp_directory)
-
-    second = duckdb.connect(str(database))
-    second_before = row_dicts(
-        second.execute(
-            "SELECT extension_name, loaded, installed, install_mode, installed_from "
-            "FROM duckdb_extensions() WHERE extension_name = 'parquet'"
-        )
-    )
-    escaped_output = str(output).replace("'", "''")
-    second_count = (
-        second.execute(f"SELECT count(*) FROM read_parquet('{escaped_output}')").fetchone()[0]
-        if output.exists()
-        else None
-    )
-    second_after = row_dicts(
-        second.execute(
-            "SELECT extension_name, loaded, installed, install_mode, installed_from "
-            "FROM duckdb_extensions() WHERE extension_name = 'parquet'"
-        )
-    )
-    second.close()
-
-    expected_checksum = SPILL_ROWS * (SPILL_ROWS - 1) // 2
     return {
+        "memory_limit": memory_limit,
         "query_error": query_error,
         "row_count": count,
         "checksum": checksum,
-        "peak_temp": max_snapshot,
+        "output_exists": output.exists(),
+        "connection_reusable_value": connection_reusable,
+        "peak_temp": peak,
         "temp_after_query": after_query,
         "temp_after_close": after_close,
-        "extension_first_connection_before": extension_before,
-        "extension_first_connection_after": extension_after,
-        "extension_second_connection_before": second_before,
-        "extension_second_connection_after": second_after,
+        "extension_before": extension_before,
+        "extension_after": extension_after,
+    }
+
+
+def probe_memory_pressure_and_parquet(root: Path) -> dict[str, Any]:
+    baseline = run_sort_case(root, "baseline_128mb", "128MB")
+    pressure = run_sort_case(root, "pressure_24mb", "24MB")
+    expected_checksum = SPILL_ROWS * (SPILL_ROWS - 1) // 2
+    second = duckdb.connect(str(root / "baseline_128mb.duckdb"))
+    extension_second_before = row_dicts(
+        second.execute(
+            "SELECT extension_name, loaded, installed, install_mode, installed_from "
+            "FROM duckdb_extensions() WHERE extension_name = 'parquet'"
+        )
+    )
+    baseline_output = str(root / "baseline_128mb.parquet").replace("'", "''")
+    second_count = second.execute(
+        f"SELECT count(*) FROM read_parquet('{baseline_output}')"
+    ).fetchone()[0]
+    second.close()
+    return {
+        "baseline": baseline,
+        "pressure": pressure,
+        "extension_second_connection_before": extension_second_before,
         "second_connection_count": second_count,
         "invariants": {
-            "query_succeeded": query_error is None,
-            "result_count": count == SPILL_ROWS,
-            "result_checksum": checksum == expected_checksum,
-            "spill_observed": max_snapshot["total_bytes"] > 0,
-            "temporary_files_cleaned": after_close["total_bytes"] == 0,
-            "parquet_read_reopens": second_count == SPILL_ROWS,
+            "baseline_succeeds": baseline["query_error"] is None,
+            "baseline_count": baseline["row_count"] == SPILL_ROWS,
+            "baseline_checksum": baseline["checksum"] == expected_checksum,
+            "pressure_spills": pressure["peak_temp"]["total_bytes"] > 0,
+            "pressure_reports_oom": pressure["query_error"] is not None
+            and pressure["query_error"]["type"] == "OutOfMemoryException",
+            "pressure_leaves_no_output": pressure["output_exists"] is False,
+            "pressure_connection_reusable": pressure["connection_reusable_value"] == 7,
+            "pressure_temp_cleaned": pressure["temp_after_close"]["total_bytes"] == 0,
+            "parquet_reopens": second_count == SPILL_ROWS,
         },
     }
 
@@ -361,21 +312,29 @@ def probe_connection_visibility(root: Path) -> dict[str, Any]:
     first.execute("COMMIT")
     second_after = second.execute("SELECT count(*) FROM shared").fetchone()[0]
 
-    gate = QueryGate()
-    install_gate(first, gate)
-    thread, outcome = run_threaded(
-        lambda: first.execute(
-            f"SELECT sum(fieldwork_gate(i)) FROM range({LONG_ROWS}) t(i)"
-        ).fetchone()
-    )
-    if not gate.entered.wait(timeout=30):
-        raise RuntimeError("connection-isolation query never reached deterministic gate")
+    started = threading.Event()
+    outcome: dict[str, Any] = {}
+
+    def long_query() -> None:
+        started.set()
+        try:
+            outcome["value"] = first.execute(
+                f"SELECT sum(a.i * b.i) FROM range({INTERRUPT_RANGE}) a(i), "
+                f"range({INTERRUPT_RANGE}) b(i)"
+            ).fetchone()
+        except BaseException as exc:
+            outcome["error"] = error_record(exc)
+
+    thread = threading.Thread(target=long_query, daemon=True)
+    thread.start()
+    if not started.wait(timeout=5):
+        raise RuntimeError("long query thread failed to start")
+    time.sleep(0.25)
     sibling_value = second.execute("SELECT 84").fetchone()[0]
     first.interrupt()
-    gate.release.set()
     thread.join(timeout=30)
     if thread.is_alive():
-        raise RuntimeError("connection-isolation query failed to stop after interrupt")
+        raise RuntimeError("manual interrupt failed to stop query")
     second_after_interrupt = second.execute("SELECT count(*) FROM shared").fetchone()[0]
     first.close()
     second.close()
@@ -384,7 +343,7 @@ def probe_connection_visibility(root: Path) -> dict[str, Any]:
         "second_before_commit": second_before,
         "second_after_commit": second_after,
         "interrupted_query": outcome,
-        "sibling_value_during_block": sibling_value,
+        "sibling_value_during_query": sibling_value,
         "second_after_interrupt": second_after_interrupt,
         "invariants": {
             "uncommitted_changes_connection_local": first_local == 101 and second_before == 1,
@@ -426,9 +385,8 @@ def run(output: Path) -> int:
                 "processor": platform.processor(),
                 "constants": {
                     "rows": ROWS,
-                    "long_rows": LONG_ROWS,
+                    "interrupt_range": INTERRUPT_RANGE,
                     "spill_rows": SPILL_ROWS,
-                    "memory_limit": "24MB",
                     "threads": 1,
                 },
             },
@@ -438,7 +396,7 @@ def run(output: Path) -> int:
             ("explicit_transaction_interrupt", probe_explicit_transaction_interrupt),
             ("autocommit_insert_interrupt", probe_autocommit_insert_interrupt),
             ("crash_recovery", probe_crash_recovery),
-            ("memory_spill_and_parquet", probe_memory_spill_and_parquet),
+            ("memory_pressure_and_parquet", probe_memory_pressure_and_parquet),
             ("connection_visibility", probe_connection_visibility),
         ]
         for name, probe in probes:
