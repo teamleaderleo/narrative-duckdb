@@ -1,0 +1,35 @@
+name: Fieldwork DuckDB issue 28
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - fieldwork/**
+      - .github/workflows/fieldwork-duckdb-issue-28.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out testbed branch
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned DuckDB client
+        run: python -m pip install --require-hashes -r fieldwork/requirements.txt
+      - name: Run deterministic boundary probes
+        run: python fieldwork/issue28_probe.py --output fieldwork/results/issue28-latest.json
+      - name: Retain raw probe result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fieldwork-duckdb-issue-28-results
+          path: fieldwork/results/issue28-latest.json
+          if-no-files-found: error
